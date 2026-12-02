@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { supabase } from '../../config.jsx';
 import { useAuth } from '../../AuthContext.jsx';
 
@@ -8,6 +8,7 @@ export const StudentDashboard = () => {
     const [years, setYears] = useState([]);
     const [selectedYear, setSelectedYear] = useState('');
     const [estData, setEstData] = useState(null);
+    const [matriculas, setMatriculas] = useState([]);
     const [notas, setNotas] = useState([]);
     const [expandedNota, setExpandedNota] = useState(null);
     const [loading, setLoading] = useState(true);
@@ -24,61 +25,95 @@ export const StudentDashboard = () => {
     const mesActualId = new Date().getMonth() + 1;
     const mesActualLabel = MESES.find(m => m.id === mesActualId)?.label || 'Actual';
 
+    // Matrícula y curso del año académico seleccionado
+    const currentMatricula = useMemo(
+        () => matriculas.find(m => m.anio_academico_id === selectedYear) || null,
+        [matriculas, selectedYear]
+    );
+
+    const currentCursoId = currentMatricula?.curso_id || estData?.curso_id || null;
+    const currentCursoNombre = currentMatricula?.cursos?.nombre || estData?.cursos?.nombre || 'Pendiente';
+    const currentEstado = currentMatricula ? currentMatricula.estado : estData?.estado;
+
     useEffect(() => {
         if (profile) loadStudentInfo();
     }, [profile]);
 
     useEffect(() => {
-        if (estData) {
-            // Cargar docentes apenas tengamos el curso_id
-            loadDocentes();
+        if (currentCursoId) {
+            loadDocentes(currentCursoId);
+        } else {
+            setDocentes('Sin docente asignado');
         }
-    }, [estData]);
+    }, [currentCursoId]);
 
     const loadStudentInfo = async () => {
         setLoading(true);
         const [estRes, anRes] = await Promise.all([
-            supabase.from('estudiantes').select('*, cursos(nombre)').eq('numero_documento', profile.numero_documento).single(),
+            supabase.from('estudiantes').select('*, cursos(id, nombre)').eq('numero_documento', profile.numero_documento).single(),
             supabase.from('anios_academicos').select('*').order('anio', { ascending: false })
         ]);
 
         const loadedYears = anRes.data || [];
         setYears(loadedYears);
 
-        // Find the active year (or the anio_academico_id of the student themselves as fallback)
-        const activeY = loadedYears.find(y => y.estado);
-        const defYear = activeY?.id || estRes.data?.anio_academico_id || (loadedYears[0]?.id || '');
-        setSelectedYear(defYear);
+        const student = estRes.data;
+        setEstData(student);
 
-        setEstData(estRes.data);
+        let stMats = [];
+        if (student?.id) {
+            const { data: mats } = await supabase
+                .from('estudiante_matriculas')
+                .select('*, cursos(id, nombre), anios_academicos(id, anio, estado, valor_pension)')
+                .eq('estudiante_id', student.id);
+            stMats = mats || [];
+        }
+        setMatriculas(stMats);
+
+        const activeY = loadedYears.find(y => y.estado);
+        const enrolledInActive = activeY && stMats.some(m => m.anio_academico_id === activeY.id);
+
+        let defYear = '';
+        if (enrolledInActive) {
+            defYear = activeY.id;
+        } else if (stMats.length > 0) {
+            const sortedMats = [...stMats].sort((a, b) => (b.anios_academicos?.anio || 0) - (a.anios_academicos?.anio || 0));
+            defYear = sortedMats[0].anio_academico_id;
+        } else {
+            defYear = activeY?.id || student?.anio_academico_id || loadedYears[0]?.id || '';
+        }
+
+        setSelectedYear(defYear);
         setLoading(false);
 
-        if (estRes.data && activeY) {
-            verificarEstadoPago(estRes.data.id, activeY);
+        const yearForPayment = enrolledInActive
+            ? activeY
+            : (loadedYears.find(y => y.id === defYear) || activeY);
+
+        if (student && yearForPayment) {
+            verificarEstadoPago(student.id, yearForPayment);
         }
     };
 
-    const verificarEstadoPago = async (estudianteId, activeY) => {
+    const verificarEstadoPago = async (estudianteId, targetYearObj) => {
         try {
-            const valorPensionNormal = Number(activeY.valor_pension || 0);
+            const valorPensionNormal = Number(targetYearObj.valor_pension || 0);
 
-            // Fetch descuento
             const { data: descuentoData } = await supabase
                 .from('descuentos_pensiones')
                 .select('monto_descuento')
                 .eq('estudiante_id', estudianteId)
-                .eq('anio_academico_id', activeY.id)
+                .eq('anio_academico_id', targetYearObj.id)
                 .maybeSingle();
 
             const descuento = Number(descuentoData?.monto_descuento || 0);
-            const pensionEsperada = valorPensionNormal - descuento;
+            const pensionEsperada = Math.max(0, valorPensionNormal - descuento);
 
-            // Fetch pagos del mes actual
             const { data: pagos } = await supabase
                 .from('pagos')
                 .select('monto')
                 .eq('estudiante_id', estudianteId)
-                .eq('anio_academico_id', activeY.id)
+                .eq('anio_academico_id', targetYearObj.id)
                 .eq('mes', mesActualId);
 
             const totalPagado = (pagos || []).reduce((acc, curr) => acc + Number(curr.monto), 0);
@@ -94,22 +129,19 @@ export const StudentDashboard = () => {
         }
     };
 
-    const loadDocentes = async () => {
+    const loadDocentes = async (cursoId) => {
         try {
-            if (!estData?.curso_id) return;
+            if (!cursoId) return;
 
-            // 1. Obtener los IDs de docentes asignados al curso
             const { data: asig, error: cError } = await supabase
                 .from('docente_cursos')
                 .select('docente_id')
-                .eq('curso_id', estData.curso_id);
+                .eq('curso_id', cursoId);
 
             if (cError || !asig || asig.length === 0) {
                 setDocentes('Sin docente asignado');
                 return;
             }
-
-            // 2. Obtener los detalles de esos docentes
 
             const docenteIds = [...new Set(asig.map(a => a.docente_id))];
             const { data: docs, error: dError } = await supabase
@@ -131,7 +163,7 @@ export const StudentDashboard = () => {
     };
 
     const loadGrades = async () => {
-        if (!selectedYear || !estData?.curso_id) return;
+        if (!selectedYear || !estData?.id) return;
         setLoading(true);
         const { data } = await supabase.from('calificaciones')
             .select('*, materias(nombre)')
@@ -160,15 +192,17 @@ export const StudentDashboard = () => {
     return (
         <div className="space-y-6">
             <div className="card mb-6">
-                <div className="flex items-center justify-between mb-8">
+                <div className="flex items-center justify-between mb-8 flex-wrap gap-4">
                     <div>
                         <h2 className="text-2xl font-black text-slate-800">Mi Progreso</h2>
-                        <p className="text-slate-500 font-medium">Curso: {estData?.cursos?.nombre || 'Pendiente'}</p>
+                        <p className="text-slate-500 font-medium">
+                            Curso ({years.find(y => y.id === selectedYear)?.anio || ''}): <span className="font-bold text-slate-700">{currentCursoNombre}</span>
+                        </p>
                     </div>
                     <div className="flex flex-col sm:flex-row gap-3 items-end">
                         <div className="flex-1 sm:w-40">
                             <label className="text-[10px] font-bold text-slate-400 uppercase mb-1 block">Año Académico</label>
-                            <select className="form-input w-full" value={selectedYear} onChange={e => { setSelectedYear(e.target.value); setHasSearched(false); }}>
+                            <select className="form-input w-full" value={selectedYear} onChange={e => { setSelectedYear(e.target.value); setHasSearched(false); setNotas([]); }}>
                                 {years.map(y => <option key={y.id} value={y.id}>{y.anio}</option>)}
                             </select>
                         </div>
@@ -211,9 +245,9 @@ export const StudentDashboard = () => {
                     <div className="p-20 text-center bg-slate-50 border border-dashed border-slate-200 rounded-3xl mt-6">
                         <span className="material-symbols-outlined text-slate-300 text-6xl mb-4">analytics</span>
                         <h3 className="text-xl font-bold text-slate-500">Selecciona los filtros y haz clic en Consultar</h3>
-                        <p className="text-slate-400 max-w-xs mx-auto">Para visualizar tus calificaciones y logros del periodo seleccionado.</p>
+                        <p className="text-slate-400 max-w-xs mx-auto">Para visualizar tus calificaciones y logros del periodo y año seleccionados.</p>
                     </div>
-                ) : estData?.estado === 'retirado' ? (
+                ) : currentEstado === 'retirado' ? (
                     <div className="p-12 text-center bg-slate-100 border border-slate-200 rounded-3xl mt-6 shadow-sm">
                         <span className="material-symbols-outlined text-slate-500 text-6xl mb-4">person_off</span>
                         <h3 className="text-2xl font-black text-slate-900 mb-2">Cuenta Inactiva</h3>
@@ -241,17 +275,17 @@ export const StudentDashboard = () => {
                             <div className="flex items-center gap-3">
                                 <span className="material-symbols-outlined text-emerald-600 text-3xl">school</span>
                                 <div>
-                                    <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-0.5">Docente(s)</p>
-                                    <p className="font-bold text-slate-700 text-sm md:text-base leading-tight">{docentes}</p>
+                                    <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-0.5">Curso / Docente(s)</p>
+                                    <p className="font-bold text-slate-700 text-sm md:text-base leading-tight">{currentCursoNombre} — {docentes}</p>
                                 </div>
                             </div>
                             <div className="hidden md:block w-px h-10 bg-slate-200"></div>
                             <div className="flex items-center gap-3">
                                 <span className="material-symbols-outlined text-violet-600 text-3xl">calendar_month</span>
                                 <div>
-                                    <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-0.5">Periodo</p>
+                                    <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-0.5">Periodo / Año</p>
                                     <p className="font-bold text-slate-800 text-sm md:text-base leading-tight">
-                                        {{ 'P1': 'Primer Periodo', 'P2': 'Segundo Periodo', 'P3': 'Tercer Periodo', 'P4': 'Cuarto Periodo' }[periodo] || periodo}
+                                        {{ 'P1': 'Primer Periodo', 'P2': 'Segundo Periodo', 'P3': 'Tercer Periodo', 'P4': 'Cuarto Periodo' }[periodo] || periodo} ({years.find(y => y.id === selectedYear)?.anio})
                                     </p>
                                 </div>
                             </div>

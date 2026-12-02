@@ -70,6 +70,25 @@ export const ConfirmarCupo = () => {
                 return;
             }
 
+            // Consultar la matrícula del año activo (o la más reciente) en estudiante_matriculas
+            let cursoActualObj = data.cursos;
+            if (activeYear) {
+                const { data: matActiva } = await supabase
+                    .from('estudiante_matriculas')
+                    .select('*, cursos(*)')
+                    .eq('estudiante_id', data.id)
+                    .eq('anio_academico_id', activeYear.id)
+                    .maybeSingle();
+
+                if (matActiva?.estado === 'retirado') {
+                    mostrarToast('El estudiante se encuentra en estado retirado', 'error');
+                    return;
+                }
+                if (matActiva?.cursos) {
+                    cursoActualObj = matActiva.cursos;
+                }
+            }
+
             // Validar si ya tiene un registro de cupo (confirmado o desistido) para el año entrante
             const nextYearVal = activeYear ? activeYear.anio + 1 : new Date().getFullYear() + 1;
             const { data: cupoExistente, error: cupoError } = await supabase
@@ -91,8 +110,8 @@ export const ConfirmarCupo = () => {
                 }
             }
 
-            setStudent(data);
-            const nextG = getNextGradeName(data.cursos?.nombre || '');
+            setStudent({ ...data, cursos: cursoActualObj });
+            const nextG = getNextGradeName(cursoActualObj?.nombre || '');
             setNextGrade(nextG);
 
             // Pre-fill form

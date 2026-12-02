@@ -1,13 +1,15 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../../config.jsx';
-import { mostrarToast } from '../../utils.jsx';
+import { mostrarToast, consultarEstudiantesMatriculados } from '../../utils.jsx';
 
 export const DiscountsManager = () => {
     const [descuentos, setDescuentos] = useState([]);
     const [estudiantes, setEstudiantes] = useState([]);
     const [anios, setAnios] = useState([]);
+    const [anioFiltro, setAnioFiltro] = useState('');
     const [loading, setLoading] = useState(true);
     const [showModal, setShowModal] = useState(false);
+    const [deleteTarget, setDeleteTarget] = useState(null);
 
     // Búsqueda de estudiantes
     const [searchTerm, setSearchTerm] = useState('');
@@ -23,18 +25,16 @@ export const DiscountsManager = () => {
     const loadBaseData = async () => {
         setLoading(true);
         try {
-            // Cargar años
             const { data: aniosData, error: aniosError } = await supabase.from('anios_academicos').select('*').order('anio', { ascending: false });
             if (aniosError) throw aniosError;
             setAnios(aniosData || []);
 
             const anioActivo = aniosData?.find(a => a.estado) || aniosData?.[0];
             if (anioActivo) {
+                setAnioFiltro(anioActivo.id);
                 setFormData(prev => ({ ...prev, anio_academico_id: anioActivo.id }));
+                await loadDescuentos(anioActivo.id);
             }
-
-            // Cargar descuentos
-            await loadDescuentos(anioActivo?.id);
         } catch (err) {
             mostrarToast('Error al cargar datos base: ' + err.message, 'error');
         } finally {
@@ -44,6 +44,7 @@ export const DiscountsManager = () => {
 
     const loadDescuentos = async (anioId) => {
         if (!anioId) return;
+        setAnioFiltro(anioId);
         setLoading(true);
         try {
             const { data, error } = await supabase
@@ -64,9 +65,9 @@ export const DiscountsManager = () => {
         }
     };
 
-    // Auto-complete simple
+    // Autocomplete buscando matriculados del año seleccionado en el formulario
     useEffect(() => {
-        if (searchTerm.length < 3) {
+        if (searchTerm.trim().length < 2 || !formData.anio_academico_id) {
             setEstudiantes([]);
             return;
         }
@@ -74,23 +75,23 @@ export const DiscountsManager = () => {
         const searchTimer = setTimeout(async () => {
             setIsSearching(true);
             try {
-                const { data, error } = await supabase
-                    .from('estudiantes')
-                    .select('id, nombres, apellidos, numero_documento')
-                    .or(`nombres.ilike.%${searchTerm}%,apellidos.ilike.%${searchTerm}%,numero_documento.ilike.%${searchTerm}%`)
-                    .limit(5);
-
-                if (error) throw error;
-                setEstudiantes(data || []);
+                const matriculados = await consultarEstudiantesMatriculados(formData.anio_academico_id, { soloActivos: false });
+                const term = searchTerm.toLowerCase().trim();
+                const matches = matriculados.filter(est =>
+                    `${est.nombres || ''} ${est.apellidos || ''} ${est.numero_documento || ''} ${est.cursos?.nombre || ''}`
+                        .toLowerCase()
+                        .includes(term)
+                ).slice(0, 6);
+                setEstudiantes(matches);
             } catch (err) {
                 console.error('Busqueda error:', err);
             } finally {
                 setIsSearching(false);
             }
-        }, 300);
+        }, 250);
 
         return () => clearTimeout(searchTimer);
-    }, [searchTerm]);
+    }, [searchTerm, formData.anio_academico_id]);
 
     const handleSubmit = async (e) => {
         e.preventDefault();
@@ -129,14 +130,16 @@ export const DiscountsManager = () => {
         }
     };
 
-    const handleDelete = async (id, anioId) => {
-        if (!confirm('¿Seguro que deseas eliminar este descuento?')) return;
+    const handleConfirmDelete = async () => {
+        if (!deleteTarget) return;
         setLoading(true);
         try {
-            const { error } = await supabase.from('descuentos_pensiones').delete().eq('id', id);
+            const { error } = await supabase.from('descuentos_pensiones').delete().eq('id', deleteTarget.id);
             if (error) throw error;
             mostrarToast('Descuento eliminado', 'success');
-            loadDescuentos(anioId);
+            const targetYear = deleteTarget.anio_academico_id;
+            setDeleteTarget(null);
+            loadDescuentos(targetYear);
         } catch (err) {
             mostrarToast('Error al eliminar: ' + err.message, 'error');
         } finally {
@@ -152,8 +155,8 @@ export const DiscountsManager = () => {
                     <p className="text-slate-500">Gestiona los descuentos anuales por estudiante.</p>
                 </div>
                 <button onClick={() => {
-                    const anioActivo = anios.find(a => a.estado) || anios[0];
-                    setFormData({ ...initialFormState, anio_academico_id: anioActivo?.id });
+                    const defaultYear = anioFiltro || anios.find(a => a.estado)?.id || anios[0]?.id || '';
+                    setFormData({ ...initialFormState, anio_academico_id: defaultYear });
                     setSearchTerm('');
                     setShowModal(true);
                 }} className="btn btn-primary">
@@ -163,10 +166,11 @@ export const DiscountsManager = () => {
 
             <div className="card p-0 overflow-hidden">
                 <div className="p-4 border-b border-slate-100 flex items-center gap-4 bg-slate-50">
-                    <div className="w-1/3">
+                    <div className="w-full md:w-1/3">
                         <label className="form-label text-xs mb-1">Filtrar por Año Académico</label>
                         <select
                             className="form-input w-full"
+                            value={anioFiltro}
                             onChange={(e) => loadDescuentos(e.target.value)}
                         >
                             {anios.map(a => (
@@ -223,7 +227,7 @@ export const DiscountsManager = () => {
                                             setSearchTerm('');
                                             setShowModal(true);
                                         }} className="btn btn-ghost btn-sm text-blue-600"><span className="material-symbols-outlined">edit</span></button>
-                                        <button onClick={() => handleDelete(d.id, d.anio_academico_id)} className="btn btn-ghost btn-sm text-rose-600"><span className="material-symbols-outlined">delete</span></button>
+                                        <button onClick={() => setDeleteTarget(d)} className="btn btn-ghost btn-sm text-rose-600"><span className="material-symbols-outlined">delete</span></button>
                                     </td>
                                 </tr>
                             ))}
@@ -232,11 +236,50 @@ export const DiscountsManager = () => {
                 </div>
             </div>
 
+            {deleteTarget && (
+                <div className="modal-backdrop">
+                    <div className="modal !max-w-md animate-fadeInUp">
+                        <div className="modal-header">
+                            <h3 className="modal-title text-rose-600">Eliminar Descuento</h3>
+                            <button onClick={() => setDeleteTarget(null)} className="btn btn-ghost btn-sm">
+                                <span className="material-symbols-outlined">close</span>
+                            </button>
+                        </div>
+                        <div className="modal-body">
+                            <p className="text-slate-600 font-medium">¿Seguro que deseas eliminar este descuento?</p>
+                        </div>
+                        <div className="modal-footer">
+                            <button type="button" onClick={() => setDeleteTarget(null)} className="btn btn-ghost">Cancelar</button>
+                            <button type="button" onClick={handleConfirmDelete} className="btn bg-rose-600 hover:bg-rose-700 text-white" disabled={loading}>Eliminar</button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
             {showModal && (
                 <div className="modal open">
                     <div className="modal-content animate-zoomIn max-w-md">
                         <h3 className="text-xl font-black text-slate-800 mb-6">{formData.id ? 'Editar Descuento' : 'Registrar Descuento'}</h3>
                         <form onSubmit={handleSubmit} className="space-y-4">
+                            <div className="form-group">
+                                <label className="form-label">Año Académico</label>
+                                <select
+                                    className="form-input w-full"
+                                    value={formData.anio_academico_id}
+                                    onChange={e => {
+                                        setFormData({ ...formData, anio_academico_id: e.target.value, ...(formData.id ? {} : { estudiante_id: '', estudiante_nombre: '' }) });
+                                        setSearchTerm('');
+                                        setEstudiantes([]);
+                                    }}
+                                    required
+                                >
+                                    <option value="">Seleccionar Año</option>
+                                    {anios.map(a => (
+                                        <option key={a.id} value={a.id}>{a.anio} {a.estado ? '(Activo)' : ''}</option>
+                                    ))}
+                                </select>
+                            </div>
+
                             {!formData.id && (
                                 <div className="form-group relative">
                                     <label className="form-label">Buscar Estudiante</label>
@@ -245,7 +288,7 @@ export const DiscountsManager = () => {
                                         <input
                                             type="text"
                                             className="form-input pl-10 w-full"
-                                            placeholder="Nombre, apellido o documento..."
+                                            placeholder="Nombre, apellido, grado o documento..."
                                             value={formData.estudiante_nombre || searchTerm}
                                             onChange={e => {
                                                 setSearchTerm(e.target.value);
@@ -257,8 +300,7 @@ export const DiscountsManager = () => {
                                         {isSearching && <span className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 border-2 border-blue-600 border-t-transparent rounded-full animate-spin"></span>}
                                     </div>
 
-                                    {/* Resultados Autocomplete */}
-                                    {estudiantes.length > 0 && !formData.estudiante_id && searchTerm.length >= 3 && (
+                                    {estudiantes.length > 0 && !formData.estudiante_id && searchTerm.trim().length >= 2 && (
                                         <ul className="absolute z-10 w-full mt-1 bg-white border border-slate-200 rounded-lg shadow-lg max-h-48 overflow-y-auto">
                                             {estudiantes.map(est => (
                                                 <li
@@ -268,14 +310,14 @@ export const DiscountsManager = () => {
                                                         setFormData({
                                                             ...formData,
                                                             estudiante_id: est.id,
-                                                            estudiante_nombre: `${est.nombres} ${est.apellidos} - ${est.numero_documento}`
+                                                            estudiante_nombre: `${est.nombres} ${est.apellidos} - ${est.cursos?.nombre || ''} (${est.numero_documento})`
                                                         });
                                                         setSearchTerm('');
                                                         setEstudiantes([]);
                                                     }}
                                                 >
                                                     <div className="font-medium text-slate-800 text-sm">{est.nombres} {est.apellidos}</div>
-                                                    <div className="text-xs text-slate-500">Doc: {est.numero_documento}</div>
+                                                    <div className="text-xs text-slate-500">Doc: {est.numero_documento} • {est.cursos?.nombre || 'Sin grado'}</div>
                                                 </li>
                                             ))}
                                         </ul>
@@ -289,21 +331,6 @@ export const DiscountsManager = () => {
                                     <input type="text" className="form-input w-full bg-slate-50" value={formData.estudiante_nombre} disabled />
                                 </div>
                             )}
-
-                            <div className="form-group">
-                                <label className="form-label">Año Académico</label>
-                                <select
-                                    className="form-input w-full"
-                                    value={formData.anio_academico_id}
-                                    onChange={e => setFormData({ ...formData, anio_academico_id: e.target.value })}
-                                    required
-                                >
-                                    <option value="">Seleccionar Año</option>
-                                    {anios.map(a => (
-                                        <option key={a.id} value={a.id}>{a.anio} {a.estado ? '(Activo)' : ''}</option>
-                                    ))}
-                                </select>
-                            </div>
 
                             <div className="form-group">
                                 <label className="form-label">Valor del Descuento Mensual</label>

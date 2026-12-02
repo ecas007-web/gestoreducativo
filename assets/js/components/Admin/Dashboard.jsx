@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { supabase } from '../../config.jsx';
+import { consultarEstudiantesMatriculados } from '../../utils.jsx';
 
 export const AdminDashboard = () => {
     const [stats, setStats] = useState({ students: 0, teachers: 0, courses: 0, pendingPayments: 0 });
@@ -14,28 +15,34 @@ export const AdminDashboard = () => {
     const fetchStats = async () => {
         setLoading(true);
         try {
-            const [sts, tch, cur, pay] = await Promise.all([
-                supabase.from('estudiantes').select('id', { count: 'exact', head: true }).eq('estado', 'activo'),
+            const [activeYearRes, tch, cur, pay] = await Promise.all([
+                supabase.from('anios_academicos').select('*').eq('estado', true).maybeSingle(),
                 supabase.from('docentes').select('id', { count: 'exact', head: true }),
                 supabase.from('cursos').select('id', { count: 'exact', head: true }),
                 supabase.from('pagos').select('id', { count: 'exact', head: true }).eq('estado', 'Pendiente')
             ]);
 
+            const activeYear = activeYearRes.data;
+            let activeStudents = [];
+            if (activeYear) {
+                activeStudents = await consultarEstudiantesMatriculados(activeYear.id, { soloActivos: true });
+            } else {
+                const { data: fallback } = await supabase
+                    .from('estudiantes')
+                    .select('*, cursos(nombre)')
+                    .eq('estado', 'activo')
+                    .limit(5);
+                activeStudents = fallback || [];
+            }
+
             setStats({
-                students: sts.count || 0,
+                students: activeStudents.length,
                 teachers: tch.count || 0,
                 courses: cur.count || 0,
                 pendingPayments: pay.count || 0
             });
 
-            const { data: recent } = await supabase
-                .from('estudiantes')
-                .select('*, cursos(nombre)')
-                .eq('estado', 'activo')
-                .order('id', { ascending: false })
-                .limit(5);
-
-            setRecentStudents(recent || []);
+            setRecentStudents(activeStudents.slice(0, 5));
         } catch (err) {
             console.error(err);
         } finally {

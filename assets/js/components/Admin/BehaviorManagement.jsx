@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../../config.jsx';
 import { useAuth } from '../../AuthContext.jsx';
-import { mostrarToast } from '../../utils.jsx';
+import { mostrarToast, consultarEstudiantesMatriculados } from '../../utils.jsx';
 
 export const BehaviorManagement = () => {
     const { profile } = useAuth();
@@ -70,13 +70,11 @@ export const BehaviorManagement = () => {
     const loadStudentsAndBehaviors = async () => {
         setLoading(true);
         try {
-            // 1. Get students for this grade
-            const { data: sData } = await supabase
-                .from('estudiantes')
-                .select('id, nombres, apellidos')
-                .eq('curso_id', filterGrade)
-                .eq('estado', 'activo')
-                .order('apellidos');
+            // 1. Obtener estudiantes matriculados activos en este grado y año activo
+            const sData = await consultarEstudiantesMatriculados(activeYear.id, {
+                cursoId: filterGrade,
+                soloActivos: true
+            });
 
             setStudents(sData || []);
 
