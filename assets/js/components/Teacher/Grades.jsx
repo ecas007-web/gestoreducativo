@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { supabase } from '../../config.jsx';
-import { mostrarToast } from '../../utils.jsx';
+import { mostrarToast, consultarEstudiantesMatriculados } from '../../utils.jsx';
 import { useNavigationGuard } from '../../context/NavigationContext.jsx';
 
 export const TeacherGrades = () => {
@@ -172,24 +172,27 @@ export const TeacherGrades = () => {
     const loadData = async () => {
         setLoading(true);
         try {
-            const [cRes, mRes, sRes, yRes, scalesRes] = await Promise.all([
+            const [cRes, mRes, yRes, scalesRes] = await Promise.all([
                 supabase.from('cursos').select('*').eq('id', cursoId).single(),
                 supabase.from('curso_materias').select('materias(id, nombre)').eq('curso_id', cursoId),
-                supabase.from('estudiantes').select('*').eq('curso_id', cursoId).eq('estado', 'activo').order('apellidos'),
                 supabase.from('anios_academicos').select('*').eq('estado', true).maybeSingle(),
-                supabase.from('escalas_valorativas').select('*').order('rango_minimo', { ascending: true }),
-                supabase.from('periodos_estado').select('*').order('periodo', { ascending: true })
+                supabase.from('escalas_valorativas').select('*').order('rango_minimo', { ascending: true })
             ]);
             setCurso(cRes.data);
             setSubjects(mRes.data?.map(m => m.materias) || []);
-            setStudents(sRes.data || []);
             setActiveYear(yRes.data);
             setScales(scalesRes.data || []);
 
-            // Filtrar estados de periodos para el año activo si existe
             if (yRes.data) {
-                const { data: pData } = await supabase.from('periodos_estado').select('*').eq('anio_academico_id', yRes.data.id);
-                setPeriodosEstado(pData || []);
+                const [matriculados, pRes] = await Promise.all([
+                    consultarEstudiantesMatriculados(yRes.data.id, { cursoId, soloActivos: true }),
+                    supabase.from('periodos_estado').select('*').eq('anio_academico_id', yRes.data.id)
+                ]);
+                setStudents(matriculados || []);
+                setPeriodosEstado(pRes.data || []);
+            } else {
+                setStudents([]);
+                setPeriodosEstado([]);
             }
         } catch (err) {
             console.error(err);

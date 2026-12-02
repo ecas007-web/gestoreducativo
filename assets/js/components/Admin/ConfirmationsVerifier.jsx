@@ -4,6 +4,8 @@ import { mostrarToast } from '../../utils.jsx';
 
 export const ConfirmationsVerifier = () => {
     const [rawEstudiantes, setRawEstudiantes] = useState([]);
+    const [rawMatriculas, setRawMatriculas] = useState([]);
+    const [allAcademicYears, setAllAcademicYears] = useState([]);
     const [rawConfirmations, setRawConfirmations] = useState([]);
     const [loading, setLoading] = useState(true);
     const [filters, setFilters] = useState({ query: '', status: '', year: '', grades: [] });
@@ -17,47 +19,42 @@ export const ConfirmationsVerifier = () => {
     const loadData = async () => {
         setLoading(true);
         try {
-            // 1. Obtener año académico activo para calcular el año entrante por defecto
-            const { data: activeYearData, error: activeYearError } = await supabase
-                .from('anios_academicos')
-                .select('*')
-                .eq('estado', true)
-                .maybeSingle();
+            const [aniosRes, estRes, matRes, confRes] = await Promise.all([
+                supabase.from('anios_academicos').select('*').order('anio', { ascending: false }),
+                supabase.from('estudiantes').select('*, cursos(*)').neq('estado', 'retirado'),
+                supabase.from('estudiante_matriculas').select('*, cursos(*)').neq('estado', 'retirado'),
+                supabase.from('estudiante_confirmacion_cupo').select('*')
+            ]);
 
-            if (activeYearError) throw activeYearError;
+            if (aniosRes.error) throw aniosRes.error;
+            if (estRes.error) throw estRes.error;
+            if (confRes.error) throw confRes.error;
 
+            const loadedAnios = aniosRes.data || [];
+            const activeYearData = loadedAnios.find(a => a.estado) || loadedAnios[0];
             const defaultNextYear = activeYearData ? activeYearData.anio + 1 : new Date().getFullYear() + 1;
+            const confirmaciones = confRes.data || [];
 
-            // 2. Traer todos los estudiantes activos (con sus respectivos cursos actuales)
-            const { data: estudiantes, error: estError } = await supabase
-                .from('estudiantes')
-                .select('*, cursos(*)')
-                .eq('estado', 'activo');
+            setAllAcademicYears(loadedAnios);
+            setRawEstudiantes(estRes.data || []);
+            setRawMatriculas(matRes.data || []);
+            setRawConfirmations(confirmaciones);
 
-            if (estError) throw estError;
-
-            // 3. Traer todas las confirmaciones de cupo de la tabla estudiante_confirmacion_cupo
-            const { data: confirmaciones, error: confError } = await supabase
-                .from('estudiante_confirmacion_cupo')
-                .select('*');
-
-            if (confError) throw confError;
-
-            setRawEstudiantes(estudiantes || []);
-            setRawConfirmations(confirmaciones || []);
-
-            // Generar la lista de años disponibles de confirmación (basado en confirmaciones + año entrante por defecto)
             const years = Array.from(new Set([
                 defaultNextYear,
-                ...(confirmaciones || []).map(c => c.anio)
+                ...loadedAnios.map(a => a.anio),
+                ...confirmaciones.map(c => c.anio)
             ])).sort((a, b) => b - a);
+
+            const initialYear = confirmaciones.some(c => c.anio === activeYearData?.anio)
+                ? activeYearData.anio
+                : defaultNextYear;
 
             setAvailableYears(years);
 
-            // Seleccionar por defecto el año entrante en el filtro de año
             setFilters(prev => ({
                 ...prev,
-                year: prev.year || defaultNextYear.toString(),
+                year: prev.year || initialYear.toString(),
                 grades: []
             }));
 
@@ -77,38 +74,53 @@ export const ConfirmationsVerifier = () => {
         return "Transición (Último grado)";
     };
 
-    // Lista de grados actuales únicos extraídos de los estudiantes
+    // Lista de grados actuales únicos extraídos de las matrículas y estudiantes
     const availableGrades = useMemo(() => {
         const gradesMap = {};
+        rawMatriculas.forEach(m => {
+            if (m.cursos) gradesMap[m.cursos.id] = m.cursos.nombre;
+        });
         rawEstudiantes.forEach(est => {
-            if (est.cursos) {
-                gradesMap[est.cursos.id] = est.cursos.nombre;
-            }
+            if (est.cursos) gradesMap[est.cursos.id] = est.cursos.nombre;
         });
         return Object.entries(gradesMap).map(([id, nombre]) => ({ id, nombre }));
-    }, [rawEstudiantes]);
+    }, [rawEstudiantes, rawMatriculas]);
 
     // Combinación de datos en memoria para el año consultado
     const processedData = useMemo(() => {
         const queryYear = parseInt(filters.year) || (availableYears[0] || new Date().getFullYear() + 1);
+        const sourceYearObj = allAcademicYears.find(a => Number(a.anio) === queryYear - 1);
 
-        return rawEstudiantes.map(est => {
-            // Buscar si tiene confirmación para el año de consulta
+        const sourceMatsMap = {};
+        if (sourceYearObj) {
+            rawMatriculas
+                .filter(m => m.anio_academico_id === sourceYearObj.id)
+                .forEach(m => { sourceMatsMap[m.estudiante_id] = m; });
+        }
+
+        const sourceStudents = sourceYearObj && Object.keys(sourceMatsMap).length > 0
+            ? rawEstudiantes.filter(est => Boolean(sourceMatsMap[est.id]) || est.anio_academico_id === sourceYearObj.id)
+            : rawEstudiantes;
+
+        return sourceStudents.map(est => {
+            const matOrigen = sourceMatsMap[est.id];
+            const cursoOrigen = matOrigen?.cursos || est.cursos || null;
+            const cursoOrigenId = matOrigen?.curso_id || est.curso_id;
             const conf = rawConfirmations.find(c => c.estudiante_id === est.id && c.anio === queryYear);
 
             return {
                 id: est.id,
                 documento_estudiante: est.numero_documento,
                 nombre_completo: `${est.apellidos || ''}, ${est.nombres || ''}`.trim(),
-                grado_actual_id: est.curso_id,
-                grado_actual_nombre: est.cursos?.nombre || 'Sin grado',
-                grado_destino: conf ? conf.grado : getNextGradeName(est.cursos?.nombre || ''),
+                grado_actual_id: cursoOrigenId,
+                grado_actual_nombre: cursoOrigen?.nombre || 'Sin grado',
+                grado_destino: conf ? conf.grado : getNextGradeName(cursoOrigen?.nombre || ''),
                 anio: queryYear,
                 fecha_confirmacion: conf ? conf.fecha_confirmacion : null,
-                estado: conf ? conf.estado : 'sin_responder' // 'confirmado', 'no confirmado', 'sin_responder'
+                estado: conf ? conf.estado : 'sin_responder'
             };
         });
-    }, [rawEstudiantes, rawConfirmations, filters.year, availableYears]);
+    }, [rawEstudiantes, rawMatriculas, allAcademicYears, rawConfirmations, filters.year, availableYears]);
 
     // Filtros aplicados a los datos unificados
     const filteredData = useMemo(() => {

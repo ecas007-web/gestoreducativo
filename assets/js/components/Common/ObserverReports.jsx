@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../../config.jsx';
-import { mostrarToast } from '../../utils.jsx';
+import { mostrarToast, consultarEstudiantesMatriculados } from '../../utils.jsx';
 import { useAuth } from '../../AuthContext.jsx';
 import PizZip from 'pizzip';
 import Docxtemplater from 'docxtemplater';
@@ -9,43 +9,49 @@ import JSZip from 'jszip';
 
 export const ObserverReports = () => {
     const { profile } = useAuth();
+    const [years, setYears] = useState([]);
+    const [selectedYearId, setSelectedYearId] = useState('');
     const [courses, setCourses] = useState([]);
     const [students, setStudents] = useState([]);
     const [selectedCourse, setSelectedCourse] = useState('');
     const [selectedStudent, setSelectedStudent] = useState('');
     const [loading, setLoading] = useState(false);
     const [generating, setGenerating] = useState(false);
-    const [activeYear, setActiveYear] = useState(null);
-    const [observations, setObservations] = useState([]); // Students with their history
-    const [previewData, setPreviewData] = useState(null); // Selected student data for preview
+    const [observations, setObservations] = useState([]);
+    const [previewData, setPreviewData] = useState(null);
+
+    const selectedYearObj = years.find(y => y.id === selectedYearId) || null;
 
     useEffect(() => {
         loadInitialData();
     }, [profile]);
 
     useEffect(() => {
-        if (selectedCourse) {
+        setSelectedStudent('');
+        if (selectedCourse && selectedYearId) {
             loadStudents();
         } else {
             setStudents([]);
-            setSelectedStudent('');
         }
-    }, [selectedCourse]);
+    }, [selectedCourse, selectedYearId]);
 
     useEffect(() => {
-        if (selectedCourse) {
+        if (selectedCourse && selectedYearId) {
             loadObservations();
         } else {
             setObservations([]);
             setPreviewData(null);
         }
-    }, [selectedCourse, selectedStudent, activeYear]);
+    }, [selectedCourse, selectedStudent, selectedYearId, students]);
 
     const loadInitialData = async () => {
         if (!profile) return;
         try {
-            const { data: year } = await supabase.from('anios_academicos').select('*').eq('estado', true).maybeSingle();
-            setActiveYear(year);
+            const { data: allYears } = await supabase.from('anios_academicos').select('*').order('anio', { ascending: false });
+            const loadedYears = allYears || [];
+            setYears(loadedYears);
+            const active = loadedYears.find(y => y.estado) || loadedYears[0];
+            if (active) setSelectedYearId(active.id);
 
             if (profile.rol === 'admin') {
                 const { data } = await supabase.from('cursos').select('*').order('nombre');
@@ -72,33 +78,48 @@ export const ObserverReports = () => {
     };
 
     const loadStudents = async () => {
-        const { data } = await supabase.from('estudiantes').select('*').eq('curso_id', selectedCourse).eq('estado', 'activo').order('apellidos');
-        setStudents(data || []);
+        try {
+            const data = await consultarEstudiantesMatriculados(selectedYearId, {
+                cursoId: selectedCourse,
+                soloActivos: false
+            });
+            setStudents(data || []);
+        } catch (err) {
+            mostrarToast('Error al cargar estudiantes: ' + err.message, 'error');
+        }
     };
 
     const loadObservations = async () => {
-        if (!activeYear || !selectedCourse) {
+        if (!selectedYearId || !selectedCourse) {
+            setObservations([]);
+            setPreviewData(null);
+            return;
+        }
+        if (students.length === 0) {
             setObservations([]);
             setPreviewData(null);
             return;
         }
         setLoading(true);
         try {
-            let query = supabase.from('estudiantes')
-                .select('*, curso:cursos(*), historial:estudiante_observador(*)')
-                .order('apellidos');
+            const targetStudents = selectedStudent
+                ? students.filter(s => s.id === selectedStudent)
+                : students;
 
-            if (selectedCourse) query = query.eq('curso_id', selectedCourse).eq('estado', 'activo');
-            if (selectedStudent) query = query.eq('id', selectedStudent).eq('estado', 'activo');
+            const studentIds = targetStudents.map(s => s.id);
+            const { data: histData, error } = await supabase
+                .from('estudiante_observador')
+                .select('*')
+                .eq('anio_academico_id', selectedYearId)
+                .in('estudiante_id', studentIds);
 
-            const { data, error } = await query;
             if (error) throw error;
 
-            const formattedData = (data || []).map(student => ({
+            const formattedData = targetStudents.map(student => ({
                 id: student.id,
                 estudiante: student,
-                historial: (student.historial || [])
-                    .filter(h => h.anio_academico_id === activeYear?.id)
+                historial: (histData || [])
+                    .filter(h => h.estudiante_id === student.id)
                     .sort((a, b) => a.periodo.localeCompare(b.periodo))
             }));
 
@@ -125,7 +146,7 @@ export const ObserverReports = () => {
 
     const getFullMappedData = (studentData) => {
         const student = studentData.estudiante;
-        const curso = student.curso;
+        const curso = student.curso || student.cursos || courses.find(c => c.id === selectedCourse);
         const fechaActualLong = new Date().toLocaleDateString('es-ES', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
 
         return {
@@ -136,11 +157,10 @@ export const ObserverReports = () => {
             'tipo_documento': student.tipo_documento || '',
             'curso': (curso?.nombre || '').toUpperCase(),
             'grado': (curso?.nombre || '').toUpperCase(),
-            'anio': activeYear?.anio || '',
-            'año': activeYear?.anio || '',
+            'anio': selectedYearObj?.anio || '',
+            'año': selectedYearObj?.anio || '',
             'fecha actual': fechaActualLong,
             'fecha': new Date().toLocaleDateString(),
-            // Otros datos
             'fecha_nac': student.fecha_nac || '',
             'lugar_nacimiento': student.lugar_nacimiento || '',
             'direccion': student.direccion || '',
@@ -149,7 +169,6 @@ export const ObserverReports = () => {
             'celular': student.celular || '',
             'eps': student.eps || '',
             'tipo_sangre': student.tipo_sangre || '',
-            // Familiares
             'nombre_padre': (student.nombre_padre || '').toUpperCase(),
             'documento_padre': student.documento_padre || '',
             'ocupacion_padre': student.ocupacion_padre || '',
@@ -158,7 +177,6 @@ export const ObserverReports = () => {
             'documento_madre': student.documento_madre || '',
             'ocupacion_madre': student.ocupacion_madre || '',
             'telefono_madre': student.telefono_madre || '',
-            // Bucle de periodos
             'observadores': studentData.historial.map(h => ({
                 periodo: periodNames[h.periodo] || h.periodo,
                 fortalezas: h.fortalezas || '',
@@ -169,33 +187,11 @@ export const ObserverReports = () => {
         };
     };
 
-    const handleGenerateSingle = async (studentData) => {
-        if (!studentData?.historial?.length) {
-            mostrarToast('No hay historial para este estudiante.', 'warning');
-            return;
-        }
-        setGenerating(true);
-        try {
-            const resp = await fetch('/plantillas/plantilla_observador.docx');
-            const content = await resp.arrayBuffer();
-            const zip = new PizZip(content);
-            const doc = new Docxtemplater(zip, { paragraphLoop: true, linebreaks: true, delimiters: { start: '%', end: '%' } });
-
-            const data = getFullMappedData(studentData);
-            doc.render(data);
-
-            const out = doc.getZip().generate({ type: 'blob' });
-            saveAs(out, `Observador_${data.apellidos}_${data.nombres}.docx`);
-        } catch (err) {
-            console.error(err);
-            mostrarToast('Error al generar DOCX', 'error');
-        } finally {
-            setGenerating(false);
-        }
-    };
-
     const handleGenerateBulk = async (mode = 'single_doc') => {
-        if (!observations.length) return mostrarToast('No hay datos', 'warning');
+        if (!observations.length) return mostrarToast('No hay datos para el curso/año seleccionado', 'warning');
+        const conHistorial = observations.filter(s => s.historial.length > 0);
+        if (!conHistorial.length) return mostrarToast('No hay registros de observador en este año para los alumnos seleccionados', 'warning');
+
         setGenerating(true);
         try {
             const resp = await fetch('/plantillas/plantilla_observador.docx');
@@ -203,25 +199,23 @@ export const ObserverReports = () => {
 
             if (mode === 'zip') {
                 const zip = new JSZip();
-                for (const studentData of observations) {
-                    if (!studentData.historial.length) continue;
+                for (const studentData of conHistorial) {
                     const docZip = new PizZip(templateBuffer);
                     const doc = new Docxtemplater(docZip, { delimiters: { start: '%', end: '%' } });
                     const data = getFullMappedData(studentData);
                     doc.render(data);
-                    zip.file(`Observador_${data.apellidos}_${data.nombres}.docx`, doc.getZip().generate({ type: 'uint8array' }));
+                    zip.file(`Observador_${data.apellidos}_${data.nombres}_${selectedYearObj?.anio}.docx`, doc.getZip().generate({ type: 'uint8array' }));
                 }
-                saveAs(await zip.generateAsync({ type: 'blob' }), `Observadores_${activeYear?.anio}.zip`);
+                saveAs(await zip.generateAsync({ type: 'blob' }), `Observadores_${selectedYearObj?.anio}.zip`);
             } else {
                 const docZip = new PizZip(templateBuffer);
                 const doc = new Docxtemplater(docZip, { delimiters: { start: '%', end: '%' } });
                 doc.render({
-                    estudiantes_lista: observations
-                        .filter(s => s.historial.length > 0)
-                        .map(s => getFullMappedData(s))
+                    estudiantes_lista: conHistorial.map(s => getFullMappedData(s))
                 });
-                saveAs(doc.getZip().generate({ type: 'blob' }), `Observadores_Consolidado_${activeYear?.anio}.docx`);
+                saveAs(doc.getZip().generate({ type: 'blob' }), `Observadores_Consolidado_${selectedYearObj?.anio}.docx`);
             }
+            mostrarToast('Observador descargado correctamente', 'success');
         } catch (err) {
             console.error(err);
             mostrarToast('Error en generación masiva', 'error');
@@ -235,20 +229,32 @@ export const ObserverReports = () => {
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
                 <div>
                     <h2 className="text-2xl font-black text-slate-800">Reporte de Observador</h2>
-                    <p className="text-slate-500 font-medium">Informes detallados por estudiante (Historial Completo).</p>
+                    <p className="text-slate-500 font-medium">Informes detallados por estudiante y año académico (Historial Completo).</p>
                 </div>
             </div>
 
             <div className="card p-0 overflow-hidden mb-6">
                 <div className="flex flex-wrap gap-4 p-4 bg-slate-50 border-b items-end">
-                    <div className="form-group mb-0 min-w-[250px] flex-1">
+                    <div className="form-group mb-0 min-w-[180px]">
+                        <label className="text-[10px] md:text-xs uppercase font-bold text-blue-600 mb-1 block">Año Académico</label>
+                        <select
+                            className="form-input !py-2 text-sm md:text-base font-bold"
+                            value={selectedYearId}
+                            onChange={e => setSelectedYearId(e.target.value)}
+                        >
+                            {years.map(y => (
+                                <option key={y.id} value={y.id}>{y.anio} {y.estado ? '(Activo)' : ''}</option>
+                            ))}
+                        </select>
+                    </div>
+                    <div className="form-group mb-0 min-w-[220px] flex-1">
                         <label className="text-[10px] md:text-xs uppercase font-bold text-blue-600 mb-1 block">Curso</label>
                         <select className="form-input !py-2 text-sm md:text-base" value={selectedCourse} onChange={e => setSelectedCourse(e.target.value)}>
                             <option value="">Seleccionar Curso...</option>
                             {courses.map(c => <option key={c.id} value={c.id}>{c.nombre}</option>)}
                         </select>
                     </div>
-                    <div className="form-group mb-0 min-w-[250px] flex-1">
+                    <div className="form-group mb-0 min-w-[220px] flex-1">
                         <label className="text-[10px] md:text-xs uppercase font-bold text-blue-600 mb-1 block">Estudiante (Opcional)</label>
                         <select className="form-input !py-2 text-sm md:text-base" value={selectedStudent} onChange={e => setSelectedStudent(e.target.value)} disabled={!selectedCourse}>
                             <option value="">Todos los estudiantes</option>
@@ -259,11 +265,8 @@ export const ObserverReports = () => {
 
                 <div className="flex gap-3 p-4 bg-white">
                     <button onClick={() => handleGenerateBulk('single_doc')} className="btn btn-primary flex-1 py-3" disabled={generating || !selectedCourse}>
-                        <span className="material-symbols-outlined">description</span> DESCARGAR OBSERVADOR
+                        <span className="material-symbols-outlined">description</span> DESCARGAR OBSERVADOR ({selectedYearObj?.anio || ''})
                     </button>
-                    {/*<button onClick={() => handleGenerateBulk('zip')} className="btn btn-secondary flex-1 py-3" disabled={generating || !selectedCourse}>
-                        <span className="material-symbols-outlined">folder_zip</span> Descargar ZIP
-                    </button>*/}
                 </div>
             </div>
 
@@ -271,20 +274,11 @@ export const ObserverReports = () => {
                 <div className="p-20 text-center"><span className="loading loading-spinner loading-lg text-primary"></span></div>
             ) : previewData ? (
                 <div className="space-y-4">
-                    <div className="flex justify-end gap-2">
-                        {/*<button onClick={() => window.print()} className="btn btn-ghost border-slate-200">
-                            <span className="material-symbols-outlined text-[20px]">print</span> Imprimir
-                        </button>*/}
-                        {/* <button onClick={() => handleGenerateSingle(previewData)} className="btn btn-primary" disabled={generating}>
-                            <span className="material-symbols-outlined text-[20px]">download</span> Descargar DOCX
-                        </button> */}
-                    </div>
-
                     <div className="preview-paper bg-white shadow-2xl mx-auto p-[1.5cm] md:p-[2cm] min-h-[27.9cm] w-full max-w-[21.6cm] text-slate-900 border border-slate-200 print:shadow-none print:border-none print:m-0 print:p-0">
                         <div className="border-b-4 border-blue-600 pb-4 mb-6 flex justify-between items-center">
                             <div>
                                 <h1 className="text-2xl font-black text-blue-600 uppercase">Observador del Alumno</h1>
-                                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{activeYear?.anio} - HISTORIAL COMPLETO</p>
+                                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{selectedYearObj?.anio} - HISTORIAL COMPLETO</p>
                             </div>
                         </div>
 
@@ -296,8 +290,8 @@ export const ObserverReports = () => {
                             </div>
                             <div className="p-4 bg-slate-50 rounded-xl border border-slate-100 shadow-sm">
                                 <label className="text-[9px] font-black text-slate-400 uppercase mb-1 block">Curso</label>
-                                <p className="font-bold text-slate-800 uppercase text-sm">{previewData.estudiante.curso?.nombre || 'N/A'}</p>
-                                <p className="text-[10px] text-slate-500 font-medium">Año: {activeYear?.anio}</p>
+                                <p className="font-bold text-slate-800 uppercase text-sm">{previewData.estudiante.cursos?.nombre || courses.find(c => c.id === selectedCourse)?.nombre || 'N/A'}</p>
+                                <p className="text-[10px] text-slate-500 font-medium">Año: {selectedYearObj?.anio}</p>
                             </div>
                         </div>
 
@@ -348,7 +342,7 @@ export const ObserverReports = () => {
             ) : selectedCourse ? (
                 <div className="card text-center p-20 border-dashed border-2 bg-slate-50">
                     <span className="material-symbols-outlined text-6xl text-slate-300 mb-4">group</span>
-                    <p className="text-slate-500 font-medium">Selecciona un alumno para previsualizar su historial completo.</p>
+                    <p className="text-slate-500 font-medium">Selecciona un alumno para previsualizar su historial completo en {selectedYearObj?.anio}.</p>
                 </div>
             ) : (
                 <div className="card text-center p-20 border-dashed border-2 bg-slate-50">

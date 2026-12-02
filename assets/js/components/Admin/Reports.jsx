@@ -1,12 +1,14 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../../config.jsx';
-import { mostrarToast } from '../../utils.jsx';
+import { mostrarToast, consultarEstudiantesMatriculados } from '../../utils.jsx';
 import PizZip from 'pizzip';
 import Docxtemplater from 'docxtemplater';
 import { saveAs } from 'file-saver';
 import JSZip from 'jszip';
 
 export const ReportsManager = () => {
+    const [years, setYears] = useState([]);
+    const [selectedYearId, setSelectedYearId] = useState('');
     const [courses, setCourses] = useState([]);
     const [students, setStudents] = useState([]);
     const [selectedCourse, setSelectedCourse] = useState('');
@@ -17,18 +19,34 @@ export const ReportsManager = () => {
     const [generatingCertNotas, setGeneratingCertNotas] = useState(false);
     const [periodo, setPeriodo] = useState('P1');
 
+    const selectedYearObj = years.find(y => y.id === selectedYearId) || null;
+
     useEffect(() => {
-        supabase.from('cursos').select('*').order('nombre').then(({ data }) => setCourses(data || []));
+        const loadInitial = async () => {
+            const [cRes, yRes] = await Promise.all([
+                supabase.from('cursos').select('*').order('nombre'),
+                supabase.from('anios_academicos').select('*').order('anio', { ascending: false })
+            ]);
+            setCourses(cRes.data || []);
+            const loadedYears = yRes.data || [];
+            setYears(loadedYears);
+            const active = loadedYears.find(y => y.estado) || loadedYears[0];
+            if (active) setSelectedYearId(active.id);
+        };
+        loadInitial();
     }, []);
 
     useEffect(() => {
-        if (selectedCourse) {
-            supabase.from('estudiantes').select('*').eq('curso_id', selectedCourse).eq('estado', 'activo').order('apellidos')
-                .then(({ data }) => setStudents(data || []));
+        setSelectedStudent('');
+        setReportData(null);
+        if (selectedCourse && selectedYearId) {
+            consultarEstudiantesMatriculados(selectedYearId, { cursoId: selectedCourse, soloActivos: false })
+                .then(data => setStudents(data || []))
+                .catch(err => mostrarToast('Error al cargar estudiantes: ' + err.message, 'error'));
         } else {
             setStudents([]);
         }
-    }, [selectedCourse]);
+    }, [selectedCourse, selectedYearId]);
 
     const getQualitative = (nota) => {
         if (nota >= 4.5) return { text: 'Superior', className: 'text-emerald-600' };
@@ -45,14 +63,14 @@ export const ReportsManager = () => {
     };
 
     const generateReport = async () => {
-        if (!selectedStudent) return;
+        if (!selectedStudent || !selectedYearId) return;
         setLoading(true);
         try {
             const { data: notas } = await supabase.from('calificaciones')
                 .select('*, materias(nombre)')
                 .eq('estudiante_id', selectedStudent)
                 .eq('periodo', periodo)
-                .eq('anio', new Date().getFullYear());
+                .eq('anio_academico_id', selectedYearId);
 
             const student = students.find(s => s.id === selectedStudent);
             const curso = courses.find(c => c.id === selectedCourse);
@@ -60,6 +78,7 @@ export const ReportsManager = () => {
             setReportData({
                 student,
                 curso,
+                anio: selectedYearObj?.anio || new Date().getFullYear(),
                 notas: notas || [],
                 periodo,
                 fecha: new Date().toLocaleDateString()
@@ -72,15 +91,12 @@ export const ReportsManager = () => {
     };
 
     const generateAllBulletins = async (mode = 'zip') => {
-        if (!selectedCourse) return mostrarToast('Selecciona un curso primero', 'warning');
+        if (!selectedCourse || !selectedYearObj) return mostrarToast('Selecciona año académico y curso primero', 'warning');
         setGeneratingDocx(true);
         try {
             const response = await fetch('/plantillas/plantilla_boletin.docx');
             if (!response.ok) throw new Error('No se pudo cargar la plantilla del boletín');
             const templateBuffer = await response.arrayBuffer();
-
-            const { data: activeYear } = await supabase.from('anios_academicos').select('*').eq('estado', true).maybeSingle();
-            if (!activeYear) throw new Error('No hay un año académico activo configurado.');
 
             const { data: docenteRel } = await supabase
                 .from('docente_cursos')
@@ -93,25 +109,22 @@ export const ReportsManager = () => {
                 ? `${docenteRel.docentes.nombres} ${docenteRel.docentes.apellidos}`.toUpperCase()
                 : 'POR ASIGNAR';
 
-            const { data: allStudents } = await supabase
-                .from('estudiantes')
-                .select('*')
-                .eq('curso_id', selectedCourse)
-                .eq('estado', 'activo')
-                .order('apellidos');
+            const allStudents = selectedStudent
+                ? students.filter(s => s.id === selectedStudent)
+                : students;
 
-            if (!allStudents?.length) throw new Error('No hay estudiantes en este curso.');
+            if (!allStudents?.length) throw new Error('No hay estudiantes matriculados en este curso para el año seleccionado.');
 
             const [notasRes, compRes] = await Promise.all([
                 supabase.from('calificaciones')
                     .select('*, materias(nombre)')
                     .eq('curso_id', selectedCourse)
                     .eq('periodo', periodo)
-                    .eq('anio_academico_id', activeYear.id),
+                    .eq('anio_academico_id', selectedYearObj.id),
                 supabase.from('comportamientos')
                     .select('*')
                     .eq('periodo', periodo)
-                    .eq('anio_academico_id', activeYear.id)
+                    .eq('anio_academico_id', selectedYearObj.id)
             ]);
 
             const mapStudentData = (student) => {
@@ -131,8 +144,8 @@ export const ReportsManager = () => {
                     'apellidos_y_nombres': fullName,
                     'apellidos y nombres': fullName,
                     'grado': courses.find(c => c.id === selectedCourse)?.nombre.toUpperCase() || 'N/A',
-                    'ano': activeYear?.anio || '',
-                    'año': activeYear?.anio || '',
+                    'ano': selectedYearObj.anio || '',
+                    'año': selectedYearObj.anio || '',
                     'periodo': periodLabels[periodo] || periodo,
                     'docente': teacherName,
                     'asignaturas': gradesMapped,
@@ -153,13 +166,13 @@ export const ReportsManager = () => {
                             delimiters: { start: '%', end: '%' }
                         });
                         doc.render(mapStudentData(student));
-                        zip.file(`Boletin_${student.apellidos}_${student.nombres}.docx`, doc.getZip().generate({ type: 'uint8array' }));
+                        zip.file(`Boletin_${student.apellidos}_${student.nombres}_${selectedYearObj.anio}.docx`, doc.getZip().generate({ type: 'uint8array' }));
                     } catch (e) {
                         console.error(`Error rendering student ${student.id}:`, e);
                     }
                 }
                 const content = await zip.generateAsync({ type: 'blob' });
-                saveAs(content, `Boletines_${courses.find(c => c.id === selectedCourse)?.nombre}_${periodo}.zip`);
+                saveAs(content, `Boletines_${courses.find(c => c.id === selectedCourse)?.nombre}_${periodo}_${selectedYearObj.anio}.zip`);
             } else {
                 mostrarToast('Generando documento consolidado...', 'info');
                 try {
@@ -176,12 +189,11 @@ export const ReportsManager = () => {
 
                     doc.render(data);
                     const out = doc.getZip().generate({ type: 'blob' });
-                    saveAs(out, `Boletines_Consolidado_${courses.find(c => c.id === selectedCourse)?.nombre}_${periodo}.docx`);
+                    saveAs(out, `Boletines_Consolidado_${courses.find(c => c.id === selectedCourse)?.nombre}_${periodo}_${selectedYearObj.anio}.docx`);
                 } catch (error) {
                     console.error('Error rendering consolidated DOCX:', error);
                     if (error.properties && error.properties.errors instanceof Array) {
                         const errorMessages = error.properties.errors.map(err => err.message).join('\n');
-                        console.error('Template errors:', errorMessages);
                         throw new Error(`Error en plantilla: ${errorMessages}`);
                     }
                     throw error;
@@ -196,8 +208,6 @@ export const ReportsManager = () => {
         }
     };
 
-    // Mapea el grado actual al grado correspondiente para el Certificado de Notas
-    // (punto 22): transición -> PRIMERO, parvulo -> PREJARDIN, prejardin -> JARDIN, jardin -> TRANSICION
     const getCertificateGradeName = (currentName) => {
         if (!currentName) return 'N/A';
         const clean = currentName.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
@@ -209,17 +219,14 @@ export const ReportsManager = () => {
     };
 
     const generateGradesCertificate = async () => {
-        if (!selectedStudent || periodo !== 'P4') {
-            return mostrarToast('Selecciona un estudiante y el cuarto periodo para generar el certificado de notas', 'warning');
+        if (!selectedStudent || periodo !== 'P4' || !selectedYearObj) {
+            return mostrarToast('Selecciona un año, un estudiante y el cuarto periodo para generar el certificado de notas', 'warning');
         }
         setGeneratingCertNotas(true);
         try {
             const response = await fetch('/plantillas/plantilla_certificado_notas.docx');
             if (!response.ok) throw new Error('No se pudo cargar la plantilla del certificado de notas');
             const templateBuffer = await response.arrayBuffer();
-
-            const { data: activeYear } = await supabase.from('anios_academicos').select('*').eq('estado', true).maybeSingle();
-            if (!activeYear) throw new Error('No hay un año académico activo configurado.');
 
             const student = students.find(s => s.id === selectedStudent);
             const curso = courses.find(c => c.id === selectedCourse);
@@ -229,7 +236,7 @@ export const ReportsManager = () => {
                 .select('*, materias(nombre)')
                 .eq('estudiante_id', selectedStudent)
                 .eq('periodo', 'P4')
-                .eq('anio_academico_id', activeYear.id);
+                .eq('anio_academico_id', selectedYearObj.id);
 
             const gradesMapped = (notas || [])
                 .sort((a, b) => (a.materias?.nombre || '').localeCompare(b.materias?.nombre || ''))
@@ -250,8 +257,9 @@ export const ReportsManager = () => {
                 'apellidos_y_nombres': fullName,
                 'grado': curso?.nombre,
                 'grado_siguiente': getCertificateGradeName(curso?.nombre),
-                'año': activeYear.anio,
-                'ano': activeYear.anio,
+                'año': selectedYearObj.anio,
+                'añoo': selectedYearObj.anio,
+                'ano': selectedYearObj.anio,
                 'documento': `${student.tipo_documento} ${student.numero_documento}`,
                 'fecha actual': fechaActualLong,
                 'asignaturas': gradesMapped,
@@ -270,13 +278,12 @@ export const ReportsManager = () => {
                 type: 'blob',
                 mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
             });
-            saveAs(out, `Certificado_Notas_${student.apellidos}_${student.nombres}.docx`);
-            mostrarToast('Certificado de notas generado correctamente', 'success');
+            saveAs(out, `Certificado_Notas_${student.apellidos}_${student.nombres}_${selectedYearObj.anio}.docx`);
+            mostrarToast(`Certificado de notas ${selectedYearObj.anio} generado correctamente`, 'success');
         } catch (err) {
             console.error(err);
             if (err.properties && err.properties.errors instanceof Array) {
                 const errorMessages = err.properties.errors.map(e => e.message).join('\n');
-                console.error('Template errors:', errorMessages);
                 mostrarToast(`Error en plantilla: ${errorMessages}`, 'error');
             } else {
                 mostrarToast(err.message || 'Error al generar el certificado de notas', 'error');
@@ -292,11 +299,25 @@ export const ReportsManager = () => {
                 <div className="flex justify-between items-center mb-6">
                     <div>
                         <h2 className="text-3xl font-black">Generador de Boletines</h2>
-                        <p className="text-blue-300 text-sm italic font-medium">Administra y descarga los informes académicos por curso.</p>
+                        <p className="text-blue-300 text-sm italic font-medium">Administra y descarga los informes académicos y certificados por año y curso.</p>
                     </div>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-6 items-end">
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-6 items-end">
+                    <div className="form-group">
+                        <label className="form-label text-blue-200 text-xs uppercase font-bold tracking-wider mb-2 block">Año Académico</label>
+                        <select
+                            className="form-input bg-white/10 border-white/20 text-white focus:ring-2 focus:ring-blue-500 transition-all font-bold"
+                            value={selectedYearId}
+                            onChange={e => setSelectedYearId(e.target.value)}
+                        >
+                            {years.map(y => (
+                                <option key={y.id} value={y.id} className="text-slate-800">
+                                    {y.anio} {y.estado ? '(Activo)' : ''}
+                                </option>
+                            ))}
+                        </select>
+                    </div>
                     <div className="form-group">
                         <label className="form-label text-blue-200 text-xs uppercase font-bold tracking-wider mb-2 block">Curso</label>
                         <select className="form-input bg-white/10 border-white/20 text-white focus:ring-2 focus:ring-blue-500 transition-all" value={selectedCourse} onChange={e => setSelectedCourse(e.target.value)}>
@@ -373,7 +394,7 @@ export const ReportsManager = () => {
                             <div className="text-right text-xs font-bold uppercase text-slate-500 bg-slate-50 p-4 rounded-xl border border-slate-100 italic">
                                 <p>Fecha: {reportData.fecha}</p>
                                 <p className="text-blue-600 underline">Periodo: {periodLabels[reportData.periodo]}</p>
-                                <p>Año: {new Date().getFullYear()}</p>
+                                <p>Año: {reportData.anio}</p>
                             </div>
                         </div>
 
@@ -381,13 +402,13 @@ export const ReportsManager = () => {
                             <div className="absolute top-0 right-0 w-32 h-32 bg-blue-500/5 rounded-full -mr-16 -mt-16"></div>
                             <div className="relative">
                                 <p className="text-[10px] font-black text-slate-400 uppercase mb-1">Estudiante</p>
-                                <p className="text-xl font-black text-slate-800 uppercase leading-none">{reportData.student.nombres} {reportData.student.apellidos}</p>
-                                <p className="text-sm font-medium text-slate-500 mt-1">N° Documento: {reportData.student.numero_documento}</p>
+                                <p className="text-xl font-black text-slate-800 uppercase leading-none">{reportData.student?.nombres} {reportData.student?.apellidos}</p>
+                                <p className="text-sm font-medium text-slate-500 mt-1">N° Documento: {reportData.student?.numero_documento}</p>
                             </div>
                             <div className="text-right relative">
                                 <p className="text-[10px] font-black text-slate-400 uppercase mb-1">Curso / Grado</p>
-                                <p className="text-xl font-black text-slate-800 uppercase leading-none">{reportData.curso.nombre}</p>
-                                <p className="text-sm font-medium text-slate-500 mt-1">{reportData.curso.descripcion || 'Educación Básica e Inicial'}</p>
+                                <p className="text-xl font-black text-slate-800 uppercase leading-none">{reportData.curso?.nombre}</p>
+                                <p className="text-sm font-medium text-slate-500 mt-1">{reportData.curso?.descripcion || 'Educación Básica e Inicial'}</p>
                             </div>
                         </div>
 
@@ -401,17 +422,18 @@ export const ReportsManager = () => {
                             </thead>
                             <tbody>
                                 {reportData.notas.map((n, idx) => {
-                                    const qual = getQualitative(n.nota);
+                                    const valorNota = Number(n.nota_final ?? n.nota ?? 0);
+                                    const qual = getQualitative(valorNota);
                                     return (
                                         <React.Fragment key={n.id}>
                                             <tr className={`border-b border-slate-100 ${idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/30'}`}>
                                                 <td className="py-5 px-6 font-black text-slate-800 text-sm uppercase tracking-tighter">{n.materias?.nombre}</td>
                                                 <td className="py-5 px-4 text-center">
                                                     <span className="inline-block px-3 py-1 bg-slate-100 rounded-lg font-black text-xl text-slate-800 border border-slate-200">
-                                                        {n.nota.toFixed(1)}
+                                                        {valorNota.toFixed(1)}
                                                     </span>
                                                 </td>
-                                                <td className={`py-5 px-6 text-center`}>
+                                                <td className="py-5 px-6 text-center">
                                                     <span className={`px-4 py-1.5 rounded-full font-black uppercase text-[9px] border-2 ${qual.className} border-current shadow-sm`}>
                                                         {qual.text}
                                                     </span>

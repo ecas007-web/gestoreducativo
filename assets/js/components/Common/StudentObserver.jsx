@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { supabase } from '../../config.jsx';
-import { mostrarToast } from '../../utils.jsx';
+import { mostrarToast, consultarEstudiantesMatriculados } from '../../utils.jsx';
 import { useAuth } from '../../AuthContext.jsx';
 
 export const StudentObserver = () => {
@@ -74,17 +74,16 @@ export const StudentObserver = () => {
     };
 
     const loadCourseData = async () => {
-        if (!periodo) return;
+        if (!periodo || !activeYear) return;
         try {
-            const [stdRes, obsRes] = await Promise.all([
-                supabase.from('estudiantes').select('*').eq('curso_id', selectedCourse).eq('estado', 'activo').order('apellidos'),
+            const [stds, obsRes] = await Promise.all([
+                consultarEstudiantesMatriculados(activeYear.id, { cursoId: selectedCourse, soloActivos: true }),
                 supabase.from('estudiante_observador').select('*').match({
                     periodo: periodo,
                     anio_academico_id: activeYear.id
                 })
             ]);
 
-            const stds = stdRes.data || [];
             const obsMap = {};
             (obsRes.data || []).forEach(o => {
                 obsMap[o.estudiante_id] = {
