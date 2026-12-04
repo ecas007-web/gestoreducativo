@@ -89,7 +89,8 @@ export const StudentsManager = () => {
             const matByStudentId = {};
             matsForYear.forEach(m => { matByStudentId[m.estudiante_id] = m; });
 
-            // Estudiantes que ya tienen matrícula en cualquier año (para saber si hace falta respaldo)
+            // Estudiantes que ya tienen matrícula en cualquier año (solo usar respaldo si no tienen ninguna)
+            const studentsWithAnyMatricula = new Set(matriculas.map(m => m.estudiante_id));
             const studentsList = [];
 
             rawStudents.forEach(st => {
@@ -106,8 +107,8 @@ export const StudentsManager = () => {
                         anio_nombre: anioObj?.anio || '',
                         estado: mat.estado || 'activo'
                     });
-                } else if (st.anio_academico_id === filters.anioId) {
-                    // Respaldo para registros previos aún no migrados en estudiante_matriculas
+                } else if (!studentsWithAnyMatricula.has(st.id) && st.anio_academico_id === filters.anioId) {
+                    // Respaldo solo para registros antiguos aún sin ninguna fila en estudiante_matriculas
                     const anioObj = yearsMap[st.anio_academico_id] || null;
                     studentsList.push({
                         ...st,
@@ -303,6 +304,7 @@ export const StudentsManager = () => {
         setPromoCourseFilter('');
         setPromoCupoFilter('');
         setPromoQuery('');
+        setPromoSelected({});
         setShowPromoModal(true);
     };
 
@@ -360,19 +362,15 @@ export const StudentsManager = () => {
         return list.sort((a, b) => (a.apellidos || '').localeCompare(b.apellidos || ''));
     }, [promoSourceYearId, promoTargetYearId, matriculas, rawStudents, courses, years, confirmations]);
 
-    // Inicializar selección y cursos sugeridos cuando cambian los candidatos o años en el modal
+    // Inicializar cursos sugeridos sin seleccionar ningún estudiante por defecto
     useEffect(() => {
         if (!showPromoModal) return;
         const nextTargets = {};
-        const nextSelected = {};
         promoCandidates.forEach(c => {
             nextTargets[c.id] = c.suggested_target_id;
-            // Pre-seleccionar automáticamente los que aún no están en el año destino y no desistieron explícitamente del cupo
-            const eligibleByDefault = !c.already_in_target && c.source_estado !== 'graduado' && c.cupo_estado !== 'no confirmado' && Boolean(c.suggested_target_id);
-            nextSelected[c.id] = eligibleByDefault;
         });
         setPromoTargetCourses(nextTargets);
-        setPromoSelected(nextSelected);
+        setPromoSelected({});
     }, [promoCandidates, showPromoModal]);
 
     const filteredPromoCandidates = useMemo(() => {

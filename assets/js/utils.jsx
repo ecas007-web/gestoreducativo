@@ -185,18 +185,22 @@ export async function consultarEstudiantesMatriculados(anioId, { cursoId = null,
     const { data: fallbackEst } = await fallbackQuery;
     const idsEnMatricula = new Set(mappedFromMatriculas.map(e => e.id));
 
-    // Verificar además que esos estudiantes de respaldo no tengan ya otra matrícula registrada en ese año (p. ej. retirado o en otro curso)
-    let idsConMatriculaEnAnio = idsEnMatricula;
-    if ((fallbackEst || []).some(e => !idsEnMatricula.has(e.id))) {
-        const { data: todasMatAnio } = await supabase
+    // Verificar que los estudiantes de respaldo no tengan ya matrículas gestionadas en estudiante_matriculas
+    let idsConMatricula = idsEnMatricula;
+    const candidatosFallback = (fallbackEst || []).filter(e => !idsEnMatricula.has(e.id));
+    if (candidatosFallback.length > 0) {
+        const { data: todasMat } = await supabase
             .from('estudiante_matriculas')
             .select('estudiante_id')
-            .eq('anio_academico_id', anioId);
-        idsConMatriculaEnAnio = new Set((todasMatAnio || []).map(m => m.estudiante_id));
+            .in('estudiante_id', candidatosFallback.map(e => e.id));
+        idsConMatricula = new Set([
+            ...idsEnMatricula,
+            ...(todasMat || []).map(m => m.estudiante_id)
+        ]);
     }
 
     const extras = (fallbackEst || [])
-        .filter(e => !idsConMatriculaEnAnio.has(e.id))
+        .filter(e => !idsConMatricula.has(e.id))
         .map(e => ({
             ...e,
             curso: e.cursos,
